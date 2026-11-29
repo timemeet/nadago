@@ -13,6 +13,7 @@ import 'device.dart';
 import 'launch_files.dart';
 import 'transfer/airdrop/airdrop_adapter.dart';
 import 'transfer/bearer/platform_bearer.dart';
+import 'transfer/capability_router.dart';
 import 'transfer/composite_adapter.dart';
 import 'transfer/huawei_share/huawei_share_adapter.dart';
 import 'transfer/mta/mta_adapter.dart';
@@ -62,6 +63,10 @@ class _TransferHome extends StatefulWidget {
 class _TransferHomeState extends State<_TransferHome> {
   static const _channel = MethodChannel('app.nadago/files');
   final _bearer = PlatformRadioBearer();
+  final _router = CapabilityRouter();
+  late final QuickShareAdapter _quickShareAdapter = QuickShareAdapter(
+    bearer: _bearer,
+  );
   late final HuaweiShareAdapter _huaweiAdapter = HuaweiShareAdapter(
     bearer: _bearer,
   );
@@ -73,7 +78,7 @@ class _TransferHomeState extends State<_TransferHome> {
         prefix: 'qs',
         label: 'Quick Share',
         defaultBearerLabel: 'Wi-Fi LAN',
-        adapter: QuickShareAdapter(),
+        adapter: _quickShareAdapter,
       ),
       ProtocolRegistration(
         prefix: 'hw',
@@ -94,9 +99,15 @@ class _TransferHomeState extends State<_TransferHome> {
         adapter: _airDropAdapter,
       ),
     ]),
+    queryAvailableDiskBytes: () => _bearer.getAvailableDiskBytes(),
   );
   final files = <String>[];
+  final _fileSizes = <String, int>{};
+  final _expandedOffers = <String>{};
   final _pendingShared = <String>[];
+  HostRadioCapabilities? _hostCaps;
+  SmartRoutePlan? _routeHint;
+  Map<String, Object?>? _activeP2pGroup;
   bool _readingShared = false;
   _Page page = _Page.home;
   bool importing = false;
@@ -107,17 +118,70 @@ class _TransferHomeState extends State<_TransferHome> {
   void initState() {
     super.initState();
     unawaited(controller.loadProfile());
+    unawaited(_refreshHostCapabilities());
     if (widget.launchArguments.isNotEmpty) unawaited(_readLaunchArguments());
     if (hasNativeFiles) {
       _channel.setMethodCallHandler((call) async {
         if (call.method == 'incoming') {
-          _importPaths((call.arguments as List).cast<String>());
+          await _handleIncomingBatch((call.arguments as List).cast<String>());
         }
         if (call.method == 'importError') controller.report('无法读取分享的文件。');
         if (call.method == 'shareInboxChanged') await _readShared();
       });
       unawaited(_readPending());
     }
+  }
+
+  Future<void> _refreshHostCapabilities() async {
+    final caps = await _bearer.probeCapabilities();
+    final hint = _router.recommend(
+      local: caps,
+      peer: const PeerEcosystemProfile(
+        platform: 'harmony_os',
+        supportsHuaweiShare: true,
+        supportsQuickShare: true,
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _hostCaps = caps;
+      _routeHint = hint;
+    });
+  }
+
+  Future<void> _handleIncomingBatch(List<String> incoming) async {
+    if (!mounted || incoming.isEmpty) return;
+    if (files.isEmpty || controller.sending) {
+      _importPaths(incoming);
+      return;
+    }
+    final action = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('收到新的待发送文件'),
+        content: Text('当前已有 ${files.length} 个文件，是否追加新传入的 ${incoming.length} 个文件，或替换为新批次？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('保持当前'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, 'replace'),
+            child: const Text('替换为新批次'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, 'append'),
+            child: const Text('追加'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'replace') {
+      files.clear();
+      _fileSizes.clear();
+    }
+    _importPaths(incoming);
   }
 
   Future<void> _readLaunchArguments() async {
@@ -169,9 +233,78 @@ class _TransferHomeState extends State<_TransferHome> {
   void _importPaths(List<String> paths) {
     if (!mounted) return;
     for (final path in paths) {
-      if (!files.contains(path) && files.length < 50) files.add(path);
+      if (!files.contains(path) && files.length < 50) {
+        files.add(path);
+        unawaited(_loadFileSize(path));
+      }
     }
     _go(_Page.send);
+  }
+
+  Future<void> _loadFileSize(String path) async {
+    try {
+      final stat = await File(path).stat();
+      if (!mounted) return;
+      if (stat.type == FileSystemEntityType.file) {
+        setState(() => _fileSizes[path] = stat.size);
+      }
+    } catch (_) {}
+  }
+
+  int get _totalSelectedBytes =>
+      files.fold<int>(0, (sum, path) => sum + (_fileSizes[path] ?? 0));
+
+  Future<void> _shareViaSystem() async {
+    if (files.isEmpty) return;
+    final opened = await _bearer.openSystemBridge(List.of(files));
+    if (!opened && mounted) {
+      controller.report('当前平台暂未提供系统分享直达入口，请从附近设备列表直接发送。');
+    }
+  }
+
+  Future<void> _toggleOffRouterP2p() async {
+    if (_activeP2pGroup != null) {
+      await _bearer.removeTemporaryP2pGroup();
+      if (mounted) {
+        setState(() => _activeP2pGroup = null);
+        controller.report('已关闭临时直连热点组。');
+      }
+      return;
+    }
+    final group = await _quickShareAdapter.startOffRouterP2pGroup();
+    if (!mounted) return;
+    if (group == null) {
+      controller.report('当前设备不支持创建临时 Wi-Fi Direct 组，请使用个人热点或同局域网。');
+      return;
+    }
+    setState(() => _activeP2pGroup = group);
+    final ssid = (group['ssid'] as String?) ?? '';
+    final pass = (group['passphrase'] as String?) ?? '';
+    final goIp = (group['goIp'] as String?) ?? '192.168.49.1';
+    controller.report('临时直连组已就绪：$ssid（密码 $pass，网关 $goIp）');
+  }
+
+  Future<void> _showSystemReceiveGuide() async {
+    final guide = Platform.isIOS || Platform.isMacOS
+        ? '在控制中心或设置中打开「隔空投送 → 所有人（10 分钟）」，免装发送端即可直接通过系统面板向本机投送。'
+        : isHarmonyOS
+        ? '下拉控制中心点开「华为分享」并选择「所有人可见（10 分钟）」，保持弹层开启以接收免装对端来件。'
+        : Platform.isAndroid
+        ? '在快捷设置中打开「Quick Share / 附近分享」并设为「所有人可见（10 分钟）」即可接收系统原生分享。'
+        : '在系统「设置 → 就近共享」中开启「附近所有人」以接收系统原生分享。';
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('使用系统原生接收'),
+        content: Text(guide),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _go(_Page next) {
@@ -396,11 +529,32 @@ class _TransferHomeState extends State<_TransferHome> {
   ];
 
   List<Widget> _send(BuildContext context) => [
-    OutlinedButton.icon(
-      icon: const Icon(Icons.attach_file_rounded),
-      onPressed: importing || controller.sending ? null : _pick,
-      label: Text(files.isEmpty ? '选择文件' : '添加文件'),
+    Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        OutlinedButton.icon(
+          icon: const Icon(Icons.attach_file_rounded),
+          onPressed: importing || controller.sending ? null : _pick,
+          label: Text(files.isEmpty ? '选择文件' : '添加文件'),
+        ),
+        if (files.isNotEmpty &&
+            (Platform.isAndroid || Platform.isMacOS))
+          OutlinedButton.icon(
+            icon: const Icon(Icons.ios_share_rounded),
+            onPressed: controller.sending ? null : _shareViaSystem,
+            label: const Text('通过系统分享'),
+          ),
+      ],
     ),
+    if (files.isNotEmpty)
+      Padding(
+        padding: const EdgeInsets.only(top: 8, bottom: 4),
+        child: Text(
+          '已选 ${files.length} 个文件 · 共 ${_size(_totalSelectedBytes)}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ),
     for (final path in files)
       ListTile(
         dense: true,
@@ -410,12 +564,18 @@ class _TransferHomeState extends State<_TransferHome> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
+        subtitle: _fileSizes.containsKey(path)
+            ? Text(_size(_fileSizes[path]!))
+            : null,
         trailing: IconButton(
           tooltip: '移除文件',
           onPressed: controller.sending
               ? null
               : () {
-                  setState(() => files.remove(path));
+                  setState(() {
+                    files.remove(path);
+                    _fileSizes.remove(path);
+                  });
                   unawaited(_readShared());
                 },
           icon: const Icon(Icons.close),
@@ -426,13 +586,37 @@ class _TransferHomeState extends State<_TransferHome> {
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
         Text('附近设备', style: Theme.of(context).textTheme.titleLarge),
-        TextButton.icon(
-          onPressed: controller.sending ? null : _addDirectedPeer,
-          icon: const Icon(Icons.wifi_tethering_rounded, size: 18),
-          label: const Text('定向 / 热点探测'),
+        Wrap(
+          spacing: 4,
+          children: [
+            if (_hostCaps?.hasWifiDirectGo == true)
+              TextButton.icon(
+                onPressed: controller.sending ? null : _toggleOffRouterP2p,
+                icon: Icon(
+                  _activeP2pGroup != null
+                      ? Icons.portable_wifi_off_rounded
+                      : Icons.wifi_protected_setup_rounded,
+                  size: 18,
+                ),
+                label: Text(_activeP2pGroup != null ? '关闭直连组' : '临时直连'),
+              ),
+            TextButton.icon(
+              onPressed: controller.sending ? null : _addDirectedPeer,
+              icon: const Icon(Icons.wifi_tethering_rounded, size: 18),
+              label: const Text('定向 / 热点探测'),
+            ),
+          ],
         ),
       ],
     ),
+    if (_routeHint case final hint? when hint.rationale.isNotEmpty)
+      Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Text(
+          '当前策略：${hint.rationale}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ),
     if (controller.devices.isEmpty)
       const Padding(
         padding: EdgeInsets.symmetric(vertical: 12),
@@ -487,6 +671,17 @@ class _TransferHomeState extends State<_TransferHome> {
           SendStatus.failed => '发送未完成',
           SendStatus.skipped => '已跳过',
         }),
+        trailing:
+            !controller.sending &&
+                (job.status == SendStatus.failed ||
+                    job.status == SendStatus.skipped) &&
+                files.isNotEmpty
+            ? TextButton(
+                key: Key('retry-${job.device.id}'),
+                onPressed: () => controller.retryJob(job.id, List.of(files)),
+                child: const Text('重试'),
+              )
+            : null,
       ),
     if (controller.sending)
       Wrap(
@@ -510,7 +705,7 @@ class _TransferHomeState extends State<_TransferHome> {
       contentPadding: EdgeInsets.zero,
       title: Text(controller.name),
       subtitle: Text(
-        controller.broadcasting ? '附近 Quick Share 设备可见' : '等待开启接收',
+        controller.broadcasting ? '附近设备可发现（多协议就绪）' : '等待开启接收',
       ),
       trailing: IconButton(
         tooltip: '编辑昵称和头像',
@@ -519,19 +714,30 @@ class _TransferHomeState extends State<_TransferHome> {
       ),
     ),
     const SizedBox(height: 12),
-    FilledButton.icon(
-      key: const Key('toggle-receive'),
-      onPressed: controller.changingVisibility
-          ? null
-          : controller.broadcasting
-          ? controller.stopReceiving
-          : controller.startReceiving,
-      icon: Icon(
-        controller.broadcasting
-            ? Icons.stop_circle_outlined
-            : Icons.radar_rounded,
-      ),
-      label: Text(controller.broadcasting ? '结束接收' : '开始接收'),
+    Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        FilledButton.icon(
+          key: const Key('toggle-receive'),
+          onPressed: controller.changingVisibility
+              ? null
+              : controller.broadcasting
+              ? controller.stopReceiving
+              : controller.startReceiving,
+          icon: Icon(
+            controller.broadcasting
+                ? Icons.stop_circle_outlined
+                : Icons.radar_rounded,
+          ),
+          label: Text(controller.broadcasting ? '结束接收' : '开始接收'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _showSystemReceiveGuide,
+          icon: const Icon(Icons.info_outline_rounded),
+          label: const Text('用系统接收'),
+        ),
+      ],
     ),
     const SizedBox(height: 24),
     for (final entry in controller.offers.entries)
@@ -553,6 +759,7 @@ class _TransferHomeState extends State<_TransferHome> {
 
   Widget _offer(BuildContext context, String id, ReceiveOffer offer) {
     final active = controller.isReceiving(id);
+    final expanded = _expandedOffers.contains(id);
     final total = offer.transfer.files.fold<int>(
       0,
       (sum, file) => sum + file.size,
@@ -571,10 +778,16 @@ class _TransferHomeState extends State<_TransferHome> {
             Text(
               '${_deviceLabel(offer.device.type)} · ${offer.transfer.files.length} 个文件 · ${_size(total)}',
             ),
-            Text('核对码 ${offer.transfer.pin}'),
-            const SizedBox(height: 8),
-            for (final file in offer.transfer.files)
-              Text('${file.name} · ${file.mimeType} · ${_size(file.size)}'),
+            Text('核对码 ${offer.transfer.pin}（确认与发送方一致）'),
+            TextButton(
+              onPressed: () => setState(() {
+                if (!_expandedOffers.remove(id)) _expandedOffers.add(id);
+              }),
+              child: Text(expanded ? '收起文件明细' : '查看文件明细'),
+            ),
+            if (expanded)
+              for (final file in offer.transfer.files)
+                Text('${file.name} · ${file.mimeType} · ${_size(file.size)}'),
             if (active)
               LinearProgressIndicator(value: offer.progress.clamp(0, 1)),
             OverflowBar(

@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.StatFs
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -113,9 +114,19 @@ class RadioBearerPlugin(
                 awareSession = null
                 result.success(true)
             }
+            "getAvailableDiskBytes" -> {
+                val path = call.argument<String>("path")
+                result.success(getAvailableDiskBytes(path))
+            }
             else -> result.notImplemented()
         }
     }
+
+    private fun getAvailableDiskBytes(path: String?): Long? =
+        runCatching {
+            val target = if (!path.isNullOrBlank()) File(path) else context.filesDir
+            StatFs(target.absolutePath).availableBytes
+        }.getOrNull()
 
     @SuppressLint("MissingPermission")
     private fun startBleScan(): Boolean {

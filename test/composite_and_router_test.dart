@@ -20,9 +20,9 @@ void main() {
 
     await controller.discover();
     // Same raw peer ID "dev1" from two protocols must NOT collide.
-    qs.emit(const PeerFound(SharePeer('dev1', DeviceIdentity('Pixel 10', DeviceType.phone))));
-    hw.emit(const PeerFound(SharePeer('dev1', DeviceIdentity('peer-phone', DeviceType.phone))));
-    mta.emit(const PeerFound(SharePeer('dev2', DeviceIdentity('小米 15', DeviceType.phone))));
+    qs.emit(const PeerFound(SharePeer('dev1', DeviceIdentity('Peer Alpha', DeviceType.phone))));
+    hw.emit(const PeerFound(SharePeer('dev1', DeviceIdentity('Peer Beta', DeviceType.phone))));
+    mta.emit(const PeerFound(SharePeer('dev2', DeviceIdentity('Peer Gamma', DeviceType.phone))));
     await Future<void>.delayed(Duration.zero);
 
     expect(controller.devices.keys, containsAll(['qs:dev1', 'hw:dev1', 'mta:dev2']));

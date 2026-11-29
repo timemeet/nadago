@@ -111,11 +111,16 @@ class AirDropAdapter implements TransferAdapter {
           }
           return;
         }
-        if (ev.host != null && ev.port != null && ev.port! > 0) {
+        final resolvedAddress = formatAwdlTargetAddress(
+          ip: ev.ip,
+          host: ev.host,
+          interfaceIndex: ev.interfaceIndex,
+        );
+        if (resolvedAddress != null && ev.port != null && ev.port! > 0) {
           registerPeer(
             id: id,
             name: ev.name,
-            address: ev.host!,
+            address: resolvedAddress,
             port: ev.port!,
             mode: AirDropRouteMode.awdlDirect,
           );
@@ -175,7 +180,7 @@ class AirDropAdapter implements TransferAdapter {
 
     _emit(TransferProgress(transferId, 0.1));
     try {
-      final addr = '${peer.address}:${peer.port}';
+      final addr = formatSocketTarget(peer.address, peer.port);
       final senderName = sender.name;
       final filePaths = List<String>.of(paths);
       final mode = peer.mode;
@@ -232,6 +237,35 @@ class AirDropAdapter implements TransferAdapter {
     await stopDiscovery();
     await stopReceiving();
     await _events.close();
+  }
+  /// Format a resolved AWDL endpoint into an address string suitable for `nadago_core`.
+  /// Preserves IPv6 link-local interface scope (`[fe80::...%<ifIndex>]`) when resolved.
+  static String? formatAwdlTargetAddress({
+    String? ip,
+    String? host,
+    int? interfaceIndex,
+  }) {
+    if (ip != null && ip.isNotEmpty) {
+      if (ip.contains(':')) {
+        final hasScope = ip.contains('%');
+        final scoped = !hasScope && interfaceIndex != null && interfaceIndex > 0
+            ? '$ip%$interfaceIndex'
+            : ip;
+        return scoped.startsWith('[') ? scoped : '[$scoped]';
+      }
+      return ip;
+    }
+    if (host != null && host.isNotEmpty) {
+      return host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+    }
+    return null;
+  }
+
+  static String formatSocketTarget(String address, int port) {
+    if (address.contains(':') && !address.startsWith('[')) {
+      return '[$address]:$port';
+    }
+    return '$address:$port';
   }
 }
 

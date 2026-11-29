@@ -38,12 +38,16 @@ class TransferController extends ChangeNotifier {
   TransferController(
     this._adapter, {
     int? Function()? availableDiskBytes,
-  }) : _availableDiskBytes = availableDiskBytes {
+    Future<int?> Function()? queryAvailableDiskBytes,
+  }) : _availableDiskBytes = availableDiskBytes,
+       _queryAvailableDiskBytes = queryAvailableDiskBytes {
     _events = _adapter.events.listen(_onEvent);
   }
 
   final TransferAdapter _adapter;
   final int? Function()? _availableDiskBytes;
+  final Future<int?> Function()? _queryAvailableDiskBytes;
+  int? _cachedDiskBytes;
   late final StreamSubscription<TransferEvent> _events;
   final devices = <String, SharePeer>{};
   final selected = <String>[];
@@ -273,6 +277,7 @@ class TransferController extends ChangeNotifier {
     try {
       await _adapter.startReceiving(_identity);
       broadcasting = true;
+      unawaited(refreshAvailableDiskBytes());
       _visibilityExpiry = Timer(const Duration(minutes: 10), stopReceiving);
     } catch (error) {
       if (kDebugMode) debugPrint('Local receiver registration failed: $error');
@@ -305,8 +310,17 @@ class TransferController extends ChangeNotifier {
 
   bool isReceiving(String id) => id == _activeReceive;
 
+  Future<void> refreshAvailableDiskBytes() async {
+    final query = _queryAvailableDiskBytes;
+    if (query == null) return;
+    try {
+      final bytes = await query();
+      if (bytes != null) _cachedDiskBytes = bytes;
+    } catch (_) {}
+  }
+
   bool _hasSufficientSpace(ReceiveOffer offer) {
-    final avail = _availableDiskBytes?.call();
+    final avail = _availableDiskBytes?.call() ?? _cachedDiskBytes;
     if (avail == null) return true;
     final needed = offer.transfer.files.fold<int>(0, (sum, f) => sum + f.size);
     return avail >= needed;
@@ -373,6 +387,7 @@ class TransferController extends ChangeNotifier {
         if ((!broadcasting && !changingVisibility) || offers.length >= 8) {
           _adapter.respond(id, false);
         } else {
+          unawaited(refreshAvailableDiskBytes());
           offers[id] = ReceiveOffer(event)
             ..expiry = Timer(const Duration(seconds: 60), () => reject(id));
         }

@@ -99,6 +99,13 @@ class NadagoRustCore {
       _quickShareBleEncode = lib.lookupFunction<_JsonCallNative, _JsonCallDart>(
         'nadago_quick_share_ble_encode',
       ),
+      _quickShareBleDecode = lib.lookupFunction<_JsonCallNative, _JsonCallDart>(
+        'nadago_quick_share_ble_decode',
+      ),
+      _huaweiSoftApHandoffParse = lib
+          .lookupFunction<_JsonCallNative, _JsonCallDart>(
+            'nadago_huawei_softap_handoff_parse',
+          ),
       _quickShareUpgradeEncode = lib
           .lookupFunction<_JsonCallNative, _JsonCallDart>(
             'nadago_quick_share_upgrade_encode',
@@ -139,6 +146,8 @@ class NadagoRustCore {
   final _JsonCallDart _receiverRespond;
   final _U64JsonDart _receiverStop;
   final _JsonCallDart _quickShareBleEncode;
+  final _JsonCallDart _quickShareBleDecode;
+  final _JsonCallDart _huaweiSoftApHandoffParse;
   final _JsonCallDart _quickShareUpgradeEncode;
   final _JsonCallDart _quickShareUpgradeDecode;
   final _JsonCallDart _cdpBleEncode;
@@ -354,6 +363,12 @@ class NadagoRustCore {
     final res = _callJson(_quickShareBleEncode, fastInit);
     return (res['bytes'] as List).cast<int>();
   }
+
+  Map<String, dynamic> decodeQuickShareBle(List<int> bytes) =>
+      _callJson(_quickShareBleDecode, {'bytes': bytes});
+
+  Map<String, dynamic> parseHuaweiSoftApHandoff(List<int> jsonBytes) =>
+      _callJson(_huaweiSoftApHandoffParse, {'bytes': jsonBytes});
 
   List<int> encodeQuickShareUpgrade(Map<String, dynamic> upgrade) {
     final res = _callJson(_quickShareUpgradeEncode, upgrade);

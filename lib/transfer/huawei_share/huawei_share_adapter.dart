@@ -99,6 +99,66 @@ class HuaweiShareAdapter implements TransferAdapter {
     );
   }
 
+  /// Parse a BLE GATT SoftAP handoff payload, join the peer's temporary SoftAP
+  /// via `NEHotspotConfiguration(joinOnce: true)` (or platform equivalent), and
+  /// immediately register its gateway IP for directed CoAP 5684 discovery.
+  Future<bool> joinSoftApHandoff(List<int> handoffJsonBytes) async {
+    final core = _core;
+    final bearer = _bearer;
+    if (core == null || bearer == null) return false;
+    try {
+      final offer = core.parseHuaweiSoftApHandoff(handoffJsonBytes);
+      final ssid = offer['ssid'] as String?;
+      final passphrase = offer['passphrase'] as String?;
+      final gatewayIp = offer['gateway_ip'] as String?;
+      if (ssid == null || passphrase == null || gatewayIp == null) return false;
+      final joined = await bearer.joinTemporaryHotspot(
+        ssid: ssid,
+        passphrase: passphrase,
+        joinOnce: offer['join_once'] != false,
+      );
+      if (!joined) return false;
+      registerDirectedPeer(gatewayIp);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Detect off-router hotspot / Wi-Fi Direct client subnets (`172.20.10.x`,
+  /// `192.168.43.x`, `192.168.49.x`) and return their `.1` gateway IPs for
+  /// automatic directed CoAP discovery without multicast entitlement.
+  static List<String> discoverHotspotGatewayTargets(List<String> localIpv4s) {
+    final gateways = <String>{};
+    for (final ip in localIpv4s) {
+      final parts = ip.split('.');
+      if (parts.length != 4) continue;
+      final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+      if ((prefix == '172.20.10' ||
+              prefix == '192.168.43' ||
+              prefix == '192.168.49') &&
+          parts[3] != '1') {
+        gateways.add('$prefix.1');
+      }
+    }
+    return gateways.toList(growable: false);
+  }
+
+  Future<void> _autoRegisterHotspotGateways() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
+      final ips = [
+        for (final iface in interfaces)
+          for (final addr in iface.addresses) addr.address,
+      ];
+      for (final gw in discoverHotspotGatewayTargets(ips)) {
+        _knownTargets.add(gw);
+      }
+    } catch (_) {}
+  }
+
   @override
   Future<void> startDiscovery() async {
     if (_disposed || _discovering) return;
@@ -110,6 +170,7 @@ class HuaweiShareAdapter implements TransferAdapter {
       unawaited(bearer.startBleScan());
     }
 
+    await _autoRegisterHotspotGateways();
     await _ensureCoapSocket();
     _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       for (final ip in _knownTargets.toList()) {

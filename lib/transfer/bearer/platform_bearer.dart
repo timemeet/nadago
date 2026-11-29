@@ -113,6 +113,7 @@ class AwdlPeerEvent {
     required this.name,
     required this.domain,
     this.host,
+    this.ip,
     this.port,
     this.interfaceIndex,
     required this.added,
@@ -121,6 +122,7 @@ class AwdlPeerEvent {
   final String name;
   final String domain;
   final String? host;
+  final String? ip;
   final int? port;
   final int? interfaceIndex;
   final bool added;
@@ -164,6 +166,7 @@ class PlatformRadioBearer {
           name: (raw['name'] as String?) ?? '',
           domain: (raw['domain'] as String?) ?? 'local.',
           host: raw['host'] as String?,
+          ip: raw['ip'] as String?,
           port: raw['port'] as int?,
           interfaceIndex: raw['interfaceIndex'] as int?,
           added: (raw['added'] as bool?) ?? true,
@@ -241,6 +244,21 @@ class PlatformRadioBearer {
       _invokeBool('removeTemporaryP2pGroup');
   Future<bool> startWifiAwareSession() => _invokeBool('startWifiAwareSession');
   Future<bool> stopWifiAwareSession() => _invokeBool('stopWifiAwareSession');
+
+  /// Query available disk bytes on the target filesystem via native platform API.
+  Future<int?> getAvailableDiskBytes([String? path]) async {
+    try {
+      final res = await _channel.invokeMethod<num>(
+        'getAvailableDiskBytes',
+        path == null ? null : {'path': path},
+      );
+      return res?.toInt();
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   /// Delegates to Android 2026 system Quick Share <-> AirDrop or macOS AirDrop baseline.
   Future<bool> openSystemBridge(List<String> paths) async {

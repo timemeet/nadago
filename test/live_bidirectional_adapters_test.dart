@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -27,7 +28,38 @@ void main() {
     );
   });
 
-  test('Quick Share BLE Fast Initiation and SMB2/3 ephemeral credentials via FFI', () {
+  test('HuaweiShareAdapter auto-discovers hotspot and Wi-Fi Direct gateways', () {
+    expect(
+      HuaweiShareAdapter.discoverHotspotGatewayTargets([
+        '172.20.10.4',
+        '192.168.49.7',
+        '192.168.43.1', // host itself should not self-probe
+        '192.168.1.50', // ordinary LAN ignored
+      ]),
+      ['172.20.10.1', '192.168.49.1'],
+    );
+  });
+
+  test('AirDropAdapter formats scoped IPv6 AWDL endpoints cleanly', () {
+    expect(
+      AirDropAdapter.formatAwdlTargetAddress(
+        ip: 'fe80::1234:5678',
+        host: 'peer.local.',
+        interfaceIndex: 14,
+      ),
+      '[fe80::1234:5678%14]',
+    );
+    expect(
+      AirDropAdapter.formatSocketTarget('[fe80::1234:5678%14]', 8770),
+      '[fe80::1234:5678%14]:8770',
+    );
+    expect(
+      AirDropAdapter.formatAwdlTargetAddress(host: 'peer.local.'),
+      'peer.local',
+    );
+  });
+
+  test('Quick Share BLE decode, Huawei SoftAP handoff parse, and SMB2/3 credentials via FFI', () {
     final c = core!;
     final ble = c.encodeQuickShareBle({
       'version': 0,
@@ -37,6 +69,19 @@ void main() {
     });
     expect(ble, hasLength(9));
     expect(ble.sublist(0, 3), [0xFC, 0x12, 0x8E]);
+
+    final decodedBle = c.decodeQuickShareBle(ble);
+    expect(decodedBle['endpoint_token'], [0xAA, 0xBB, 0xCC, 0xDD]);
+    expect(decodedBle['adjusted_tx_power'], -58);
+
+    final handoff = c.parseHuaweiSoftApHandoff(
+      utf8.encode(
+        '{"ssid":"DIRECT-HW-9A2B","psk":"Nadago2026!","ip":"192.168.49.1","port":5684,"freq":5745}',
+      ),
+    );
+    expect(handoff['ssid'], 'DIRECT-HW-9A2B');
+    expect(handoff['gateway_ip'], '192.168.49.1');
+    expect(handoff['join_once'], isTrue);
 
     final smb = c.generateSmbCredentials(shareName: 'Outbox', readOnly: true);
     expect((smb['username'] as String), startsWith('nadago-'));
@@ -120,22 +165,22 @@ void main() {
       port: hwReceiver.listeningPort!,
     );
     mtaSender.registerPeer(
-      id: 'mi15',
-      name: '小米 15',
+      id: 'mta-peer',
+      name: 'MTA Peer',
       address: '127.0.0.1',
       port: mtaReceiver.listeningPort!,
       brand: 'xiaomi',
     );
     adSender.registerPeer(
-      id: 'mac-awdl',
-      name: 'MacBook Pro AWDL',
+      id: 'desktop-awdl',
+      name: 'Desktop AWDL',
       address: '127.0.0.1',
       port: adReceiver.awdlListeningPort!,
       mode: AirDropRouteMode.awdlDirect,
     );
     adSender.registerPeer(
-      id: 'pixel-nan',
-      name: 'Pixel 10 NAN',
+      id: 'phone-nan',
+      name: 'Phone NAN',
       address: '127.0.0.1',
       port: adReceiver.wifiAwareListeningPort!,
       mode: AirDropRouteMode.wifiAwareNan,
@@ -143,7 +188,7 @@ void main() {
     );
     await Future<void>.delayed(Duration.zero);
 
-    for (final id in ['hw:peer1', 'mta:mi15', 'ad:mac-awdl', 'ad:pixel-nan']) {
+    for (final id in ['hw:peer1', 'mta:mta-peer', 'ad:desktop-awdl', 'ad:phone-nan']) {
       txController.select(id);
     }
 

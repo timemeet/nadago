@@ -72,9 +72,29 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate, CBPeripheralM
       reply(probeWifiAwareAvailability())
     case "stopWifiAwareSession":
       reply(true)
+    case "getAvailableDiskBytes":
+      let path = (call.arguments as? [String: Any])?["path"] as? String
+      reply(availableDiskBytes(path: path))
     default:
       reply(FlutterMethodNotImplemented)
     }
+  }
+
+  private func availableDiskBytes(path: String?) -> Int64? {
+    let target = (path?.isEmpty == false ? path! : NSHomeDirectory())
+    let url = URL(fileURLWithPath: target)
+    if let values = try? url.resourceValues(forKeys: [
+      .volumeAvailableCapacityForImportantUsageKey,
+      .volumeAvailableCapacityKey,
+    ]) {
+      if let important = values.volumeAvailableCapacityForImportantUsage {
+        return important
+      }
+      if let standard = values.volumeAvailableCapacity {
+        return Int64(standard)
+      }
+    }
+    return nil
   }
 
   private func probeCapabilities() -> [String: Any] {

@@ -190,7 +190,7 @@ mod tests {
             device_id: [0x12, 0x34],
             supports_5ghz: true,
             sender_mode: false,
-            device_name: "小米15Ultra测试机".into(),
+            device_name: "互传演示设备名称超长截断".into(),
         };
         let encoded = adv.encode();
         let decoded = MtaBleAdvertisement::decode(&encoded).unwrap();

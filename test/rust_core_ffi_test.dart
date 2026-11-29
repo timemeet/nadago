@@ -59,7 +59,7 @@ void main() {
       'device_id': [0x42, 0x24],
       'supports_5ghz': true,
       'sender_mode': false,
-      'device_name': '小米15Pro',
+      'device_name': 'PeerPhone',
     });
     final mtaDecoded = c.decodeMtaBle(mtaAdv);
     expect(mtaDecoded['brand'], 'xiaomi');

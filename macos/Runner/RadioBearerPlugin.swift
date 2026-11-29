@@ -69,9 +69,22 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate {
     case "stopBleScan":
       central?.stopScan()
       reply(true)
+    case "getAvailableDiskBytes":
+      let path = (call.arguments as? [String: Any])?["path"] as? String
+      reply(availableDiskBytes(path: path))
     default:
       reply(FlutterMethodNotImplemented)
     }
+  }
+
+  private func availableDiskBytes(path: String?) -> Int64? {
+    let target = (path?.isEmpty == false ? path! : NSHomeDirectory())
+    let url = URL(fileURLWithPath: target)
+    guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+          let cap = values.volumeAvailableCapacity else {
+      return nil
+    }
+    return Int64(cap)
   }
 
   private func startAwdlBrowse() -> Bool {
@@ -122,6 +135,23 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate {
     return true
   }
 
+  private final class AwdlAddrContext {
+    weak var plugin: RadioBearerPlugin?
+    let name: String
+    let host: String
+    let port: Int
+    let interfaceIndex: UInt32
+    var emitted = false
+
+    init(plugin: RadioBearerPlugin, name: String, host: String, port: Int, interfaceIndex: UInt32) {
+      self.plugin = plugin
+      self.name = name
+      self.host = host
+      self.port = port
+      self.interfaceIndex = interfaceIndex
+    }
+  }
+
   private func resolveAwdlPeer(serviceName: String, interfaceIndex: UInt32) {
     var ref: DNSServiceRef?
     let context = Unmanaged.passUnretained(self).toOpaque()
@@ -143,15 +173,7 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate {
         let host = String(cString: hosttarget)
         let name = fullname.map { String(cString: $0) } ?? host
         let port = Int(UInt16(bigEndian: portBigEndian))
-        DispatchQueue.main.async {
-          plugin.channel.invokeMethod("onAwdlPeer", arguments: [
-            "name": name,
-            "host": host,
-            "port": port,
-            "interfaceIndex": Int(resolvedIf),
-            "added": true,
-          ])
-        }
+        plugin.resolveAwdlAddress(name: name, host: host, port: port, interfaceIndex: resolvedIf)
       },
       context
     )
@@ -159,6 +181,102 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate {
       DispatchQueue.global(qos: .utility).async {
         DNSServiceProcessResult(resolveRef)
       }
+    }
+  }
+
+  private func resolveAwdlAddress(name: String, host: String, port: Int, interfaceIndex: UInt32) {
+    var addrRef: DNSServiceRef?
+    let addrCtx = AwdlAddrContext(
+      plugin: self,
+      name: name,
+      host: host,
+      port: port,
+      interfaceIndex: interfaceIndex
+    )
+    let rawCtx = Unmanaged.passRetained(addrCtx).toOpaque()
+    let err = DNSServiceGetAddrInfo(
+      &addrRef,
+      DNSServiceFlags(kDNSServiceFlagsIncludeAWDL),
+      interfaceIndex,
+      DNSServiceProtocol(kDNSServiceProtocol_IPv6 | kDNSServiceProtocol_IPv4),
+      host,
+      { _, flags, resolvedIf, errorCode, _, address, _, ctx in
+        guard let ctx else { return }
+        let holder = Unmanaged<AwdlAddrContext>.fromOpaque(ctx).takeUnretainedValue()
+        if holder.emitted { return }
+        guard errorCode == kDNSServiceErr_NoError,
+              (flags & DNSServiceFlags(kDNSServiceFlagsAdd)) != 0,
+              let address,
+              let ip = RadioBearerPlugin.formatSockaddr(address) else {
+          return
+        }
+        holder.emitted = true
+        let plugin = holder.plugin
+        let peerName = holder.name
+        let peerHost = holder.host
+        let peerPort = holder.port
+        let ifIndex = Int(resolvedIf != 0 ? resolvedIf : holder.interfaceIndex)
+        DispatchQueue.main.async {
+          plugin?.channel.invokeMethod("onAwdlPeer", arguments: [
+            "name": peerName,
+            "host": peerHost,
+            "ip": ip,
+            "port": peerPort,
+            "interfaceIndex": ifIndex,
+            "added": true,
+          ])
+        }
+      },
+      rawCtx
+    )
+    guard err == kDNSServiceErr_NoError, let activeAddrRef = addrRef else {
+      Unmanaged<AwdlAddrContext>.fromOpaque(rawCtx).release()
+      DispatchQueue.main.async { [weak self] in
+        self?.channel.invokeMethod("onAwdlPeer", arguments: [
+          "name": name,
+          "host": host,
+          "port": port,
+          "interfaceIndex": Int(interfaceIndex),
+          "added": true,
+        ])
+      }
+      return
+    }
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      DNSServiceProcessResult(activeAddrRef)
+      DNSServiceRefDeallocate(activeAddrRef)
+      let holder = Unmanaged<AwdlAddrContext>.fromOpaque(rawCtx).takeRetainedValue()
+      if !holder.emitted {
+        DispatchQueue.main.async {
+          self?.channel.invokeMethod("onAwdlPeer", arguments: [
+            "name": holder.name,
+            "host": holder.host,
+            "port": holder.port,
+            "interfaceIndex": Int(holder.interfaceIndex),
+            "added": true,
+          ])
+        }
+      }
+    }
+  }
+
+  private static func formatSockaddr(_ sa: UnsafePointer<sockaddr>) -> String? {
+    var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+    switch Int32(sa.pointee.sa_family) {
+    case AF_INET6:
+      var addr = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+      guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+        return nil
+      }
+      return String(cString: buffer)
+    case AF_INET:
+      var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+      guard inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+        return nil
+      }
+      return String(cString: buffer)
+    default:
+      return nil
     }
   }
 

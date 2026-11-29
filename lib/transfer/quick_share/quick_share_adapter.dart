@@ -5,17 +5,29 @@ import 'package:bonsoir/bonsoir.dart';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
+import '../bearer/platform_bearer.dart';
+import '../rust_bridge.dart';
 import '../transfer_adapter.dart';
 import 'framed_socket.dart';
 import 'quick_share_session.dart';
 import 'wire.dart';
 
-/// Local-network Quick Share. Other native protocols can implement
-/// TransferAdapter without changing the UI or queue logic.
+/// Local-network & off-router Quick Share adapter.
+/// Combines mDNS discovery with optional BLE Fast Initiation (`0xFEF3`) scanning
+/// and temporary Wi-Fi Direct Group Owner upgrades backed by `nadago_core`.
 class QuickShareAdapter implements TransferAdapter {
+  QuickShareAdapter({
+    PlatformRadioBearer? bearer,
+    NadagoRustCore? rustCore,
+  }) : _bearer = bearer,
+       _core = rustCore ?? (bearer != null ? NadagoRustCore.tryLoad() : null);
+
+  final PlatformRadioBearer? _bearer;
+  final NadagoRustCore? _core;
   final _events = StreamController<TransferEvent>.broadcast();
   final _peers = <String, _LocatedPeer>{};
   final _sessions = <String, _Transfer>{};
+  final _bleFastInitTokens = <String>{};
   final _endpointId = QuickShareEndpoint.local(
     const DeviceIdentity('Nadago', DeviceType.unknown),
   ).id;
@@ -24,8 +36,11 @@ class QuickShareAdapter implements TransferAdapter {
   StreamSubscription<BonsoirBroadcastEvent>? _registrationEvents;
   BonsoirDiscovery? _discovery;
   StreamSubscription<BonsoirDiscoveryEvent>? _discoveryEvents;
+  StreamSubscription<BleDiscoveryEvent>? _bleSub;
   ServerSocket? _listener;
   bool _disposed = false;
+
+  Set<String> get observedBleFastInitTokens => Set.unmodifiable(_bleFastInitTokens);
 
   @override
   Stream<TransferEvent> get events => _events.stream;
@@ -37,6 +52,11 @@ class QuickShareAdapter implements TransferAdapter {
   @override
   Future<void> startDiscovery() async {
     if (_disposed || _discovery != null) return;
+    final bearer = _bearer;
+    if (bearer != null) {
+      _bleSub ??= bearer.bleDiscoveries.listen(_onBleDiscovered);
+      unawaited(bearer.startBleScan());
+    }
     final discovery = BonsoirDiscovery(type: QuickShareEndpoint.serviceType);
     _discovery = discovery;
     try {
@@ -104,8 +124,64 @@ class QuickShareAdapter implements TransferAdapter {
     }
   }
 
+  void _onBleDiscovered(BleDiscoveryEvent event) {
+    final core = _core;
+    if (core == null) return;
+    final raw =
+        event.serviceData['FEF3'] ??
+        event.serviceData['0000FEF3-0000-1000-8000-00805F9B34FB'];
+    if (raw == null || raw.length < 9) return;
+    try {
+      final decoded = core.decodeQuickShareBle(raw);
+      final token = (decoded['endpoint_token'] as List?)
+          ?.map((b) => (b as int).toRadixString(16).padLeft(2, '0'))
+          .join();
+      if (token != null && token.isNotEmpty) {
+        _bleFastInitTokens.add(token);
+      }
+    } catch (_) {
+      // Ignore unrelated BLE frames.
+    }
+  }
+
+  /// Create a temporary Wi-Fi Direct Group Owner on Android / HarmonyOS and
+  /// return the group credentials alongside the encoded `BandwidthUpgrade`
+  /// protobuf payload for off-router Quick Share negotiation.
+  Future<Map<String, Object?>?> startOffRouterP2pGroup() async {
+    final bearer = _bearer;
+    if (bearer == null) return null;
+    final group = await bearer.createTemporaryP2pGroup();
+    if (group == null) return null;
+    final ssid = (group['ssid'] as String?) ?? '';
+    final passphrase = (group['passphrase'] as String?) ?? '';
+    final goIp = (group['goIp'] as String?) ?? '192.168.49.1';
+    final freq = (group['frequency'] as num?)?.toInt() ?? 2437;
+    final port = _listener?.port ?? 0;
+    List<int>? upgradeFrame;
+    final core = _core;
+    if (core != null && ssid.isNotEmpty) {
+      try {
+        upgradeFrame = core.encodeQuickShareUpgrade({
+          'medium': 'wifi_direct',
+          'ssid': ssid,
+          'password': passphrase,
+          'gateway_ip': goIp,
+          'port': port,
+          'frequency_mhz': freq,
+        });
+      } catch (_) {}
+    }
+    return {
+      ...group,
+      'port': port,
+      'upgradeFrame': ?upgradeFrame,
+    };
+  }
+
   @override
   Future<void> stopDiscovery() async {
+    await _bleSub?.cancel();
+    _bleSub = null;
     final discovery = _discovery;
     final subscription = _discoveryEvents;
     _discovery = null;

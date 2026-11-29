@@ -12,8 +12,34 @@ android/.kotlin/
 android/app/src/main/jniLibs/
 ohos/entry/libs/
 rust/nadago_core/target/
+
+# Local private workspace & AI agent memories
+.local/
 .workbuddy/
+.claude/
+.cursor/
+.codex/
+.agents/memory/
+MEMORY.md
+
+# Local signing material, secrets & captures
+.env
+.env.*
+*.p8
+*.p12
+*.cer
+*.pem
+*.key
+*.jks
+*.keystore
+*.mobileprovision
+*.p7b
+*.xcconfig.local
+ios/Flutter/Generated.xcconfig
+ohos/build-profile.local.json5
+*.pcap
+*.pcapng
+*.har
+
 tool/__pycache__/
 *.pyc
-ios/Flutter/Generated.xcconfig
-.local/

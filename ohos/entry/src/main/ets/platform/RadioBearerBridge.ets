@@ -1,18 +1,27 @@
 import { BinaryMessenger, MethodCall, MethodChannel, MethodResult } from '@ohos/flutter_ohos';
 import { ble, wifiManager } from '@kit.ConnectivityKit';
 import { common } from '@kit.AbilityKit';
+import { statfs } from '@kit.CoreFileKit';
+
+interface BleParsedPayload {
+  manufacturerData: number[];
+  serviceData: Record<string, number[]>;
+}
 
 /**
  * Native HarmonyOS radio bearer bridge for `app.nadago/bearer`.
  * Reports real hardware capabilities (`wifiAware`, `wifiDirect`, `softAP`), manages
- * temporary Wi-Fi Direct group lifecycle, and wires `@kit.ConnectivityKit` BLE scanning.
+ * temporary Wi-Fi Direct group lifecycle, parses `@kit.ConnectivityKit` BLE AD payloads,
+ * and queries free storage space via `@kit.CoreFileKit`.
  */
 export class RadioBearerBridge {
+  private readonly context: common.UIAbilityContext;
   private readonly channel: MethodChannel;
   private activeGroup: boolean = false;
   private scanningBle: boolean = false;
 
-  constructor(_context: common.UIAbilityContext, messenger: BinaryMessenger) {
+  constructor(context: common.UIAbilityContext, messenger: BinaryMessenger) {
+    this.context = context;
     this.channel = new MethodChannel(messenger, 'app.nadago/bearer');
     this.channel.setMethodCallHandler({
       onMethodCall: (call: MethodCall, result: MethodResult): void => {
@@ -48,10 +57,57 @@ export class RadioBearerBridge {
       case 'stopBleAdvertise':
         result.success(true);
         break;
+      case 'getAvailableDiskBytes':
+        this.queryDiskFreeBytes(call, result);
+        break;
       default:
         result.notImplemented();
         break;
     }
+  }
+
+  private queryDiskFreeBytes(call: MethodCall, result: MethodResult): void {
+    const argPath = call.argument('path') as string | undefined;
+    const target = argPath && argPath.length > 0 ? argPath : this.context.filesDir;
+    statfs.getFreeSize(target)
+      .then((bytes: number) => result.success(bytes))
+      .catch(() => result.success(null));
+  }
+
+  private parseBleAdPayload(buffer?: ArrayBuffer): BleParsedPayload {
+    const manufacturerData: number[] = [];
+    const serviceData: Record<string, number[]> = {};
+    if (!buffer || buffer.byteLength === 0) {
+      return { manufacturerData: manufacturerData, serviceData: serviceData };
+    }
+    const bytes = new Uint8Array(buffer);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const length = bytes[offset];
+      if (length === 0 || offset + 1 + length > bytes.length) {
+        break;
+      }
+      const adType = bytes[offset + 1];
+      const start = offset + 2;
+      const end = offset + 1 + length;
+      if (adType === 0xFF && manufacturerData.length === 0) {
+        for (let i = start; i < end; i++) {
+          manufacturerData.push(bytes[i]);
+        }
+      } else if (adType === 0x16 && end - start >= 2) {
+        const uuid16 = ((bytes[start + 1] << 8) | bytes[start])
+          .toString(16)
+          .toUpperCase()
+          .padStart(4, '0');
+        const payload: number[] = [];
+        for (let i = start + 2; i < end; i++) {
+          payload.push(bytes[i]);
+        }
+        serviceData[uuid16] = payload;
+      }
+      offset = end;
+    }
+    return { manufacturerData: manufacturerData, serviceData: serviceData };
   }
 
   private startBleScan(): boolean {
@@ -61,12 +117,13 @@ export class RadioBearerBridge {
     try {
       ble.on('BLEDeviceFind', (results: Array<ble.ScanResult>) => {
         for (const item of results) {
+          const parsed = this.parseBleAdPayload(item.data);
           this.channel.invokeMethod('onBleDiscovered', {
             'id': item.deviceId,
             'name': item.deviceName || '',
             'rssi': item.rssi,
-            'manufacturerData': [],
-            'serviceData': {},
+            'manufacturerData': parsed.manufacturerData,
+            'serviceData': parsed.serviceData,
           });
         }
       });

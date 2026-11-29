@@ -155,6 +155,33 @@ void main() {
       expect(controller.received, hasLength(2));
     },
   );
+
+  test(
+    'async queryAvailableDiskBytes refreshes on startReceiving and rejects oversized offers',
+    () async {
+      final adapter = _FakeAdapter();
+      final controller = TransferController(
+        adapter,
+        queryAvailableDiskBytes: () async => 512,
+      );
+      addTearDown(controller.dispose);
+      await controller.startReceiving();
+      await _flushEvents();
+
+      const oversized = [
+        SharedFile(name: 'archive.zip', size: 4096, mimeType: 'application/zip'),
+      ];
+      adapter.emit(
+        const IncomingOffer('o-big', SharePeer('p1', _identity), oversized, '9999'),
+      );
+      await _flushEvents();
+
+      controller.approve('o-big');
+      await _flushEvents();
+      expect(adapter.decisions, [('o-big', false)]);
+      expect(controller.message, contains('存储空间不足'));
+    },
+  );
 }
 
 Future<void> _flushEvents() => Future<void>.delayed(Duration.zero);

@@ -343,7 +343,7 @@ mod tests {
         });
 
         let (sent, pin_s) =
-            send_wifi_aware_files(addr, secret, "iPhone test device", &[f1, f2], Duration::from_secs(10))
+            send_wifi_aware_files(addr, secret, "Peer Device", &[f1, f2], Duration::from_secs(10))
                 .unwrap();
         let (recvd, pin_r) = t.join().unwrap();
         assert_eq!(pin_s, pin_r);
