@@ -149,58 +149,75 @@ pub fn encode_cpio_gzip(paths: &[PathBuf]) -> CoreResult<(Vec<u8>, Vec<SharedFil
     encode_cpio_gzip_to_writer(paths, Vec::new())
 }
 
-/// Extract a gzip-compressed POSIX Newc CPIO archive safely into `destination` (staged + atomic rename).
-pub fn extract_cpio_gzip(compressed: &[u8], destination: &Path) -> CoreResult<Vec<SharedFileMeta>> {
+/// Stream-extract a gzip-compressed POSIX Newc CPIO archive from any `Read` source
+/// using 64 KiB fixed buffers so 200 MiB+ AirDrop transfers stay O(1) RAM.
+pub fn extract_cpio_gzip_from_reader<R: Read>(
+    source: R,
+    destination: &Path,
+) -> CoreResult<Vec<SharedFileMeta>> {
     fs::create_dir_all(destination)?;
     let stage_dir = destination.join(format!(".receiving-ad-{}", rand::random::<u64>()));
     fs::create_dir_all(&stage_dir)?;
 
     let res = (|| -> CoreResult<Vec<SharedFileMeta>> {
-        let mut decoder = GzDecoder::new(compressed);
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw)?;
-
-        let mut offset = 0usize;
+        let mut decoder = GzDecoder::new(source);
         let mut staged: Vec<(PathBuf, String, u64, String)> = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
 
-        while offset + 110 <= raw.len() {
-            if &raw[offset..offset + 6] != CPIO_NEWC_MAGIC {
+        loop {
+            let mut hdr = [0u8; 110];
+            if let Err(e) = decoder.read_exact(&mut hdr) {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(CoreError::Io(e));
+            }
+            if &hdr[0..6] != CPIO_NEWC_MAGIC {
                 return Err(CoreError::Protocol("invalid CPIO magic".into()));
             }
-            let parse_hex = |start: usize| -> CoreResult<usize> {
-                let s = std::str::from_utf8(&raw[offset + start..offset + start + 8])
+            let parse_hex = |start: usize| -> CoreResult<u64> {
+                let s = std::str::from_utf8(&hdr[start..start + 8])
                     .map_err(|_| CoreError::Protocol("non-ASCII CPIO header".into()))?;
-                usize::from_str_radix(s, 16)
+                u64::from_str_radix(s, 16)
                     .map_err(|_| CoreError::Protocol("invalid CPIO hex field".into()))
             };
             let filesize = parse_hex(54)?;
-            let namesize = parse_hex(94)?;
-            offset += 110;
-            if namesize == 0 || offset + namesize > raw.len() {
-                return Err(CoreError::Protocol("truncated CPIO filename".into()));
+            let namesize = parse_hex(94)? as usize;
+            if namesize == 0 || namesize > 4096 {
+                return Err(CoreError::Protocol("invalid CPIO filename size".into()));
             }
-            let raw_name = std::str::from_utf8(&raw[offset..offset + namesize - 1])
+            let mut name_buf = vec![0u8; namesize];
+            decoder.read_exact(&mut name_buf)?;
+            let pad_hdr = (4 - ((110 + namesize) % 4)) % 4;
+            if pad_hdr > 0 {
+                let mut skip = [0u8; 4];
+                decoder.read_exact(&mut skip[..pad_hdr])?;
+            }
+            let raw_name = std::str::from_utf8(&name_buf[..namesize - 1])
                 .map_err(|_| CoreError::Protocol("non-UTF8 CPIO filename".into()))?;
-            offset += namesize;
-            offset += (4 - ((110 + namesize) % 4)) % 4;
-
             if raw_name == CPIO_TRAILER {
                 break;
             }
-            if offset + filesize > raw.len() {
-                return Err(CoreError::Protocol("truncated CPIO file data".into()));
-            }
-            let data = &raw[offset..offset + filesize];
-            offset += filesize;
-            offset += (4 - (filesize % 4)) % 4;
 
             let safe_name = sanitize_filename(raw_name.trim_start_matches("./"));
             let tmp_path = stage_dir.join(format!("item-{}.part", staged.len()));
             let mut f = File::create(&tmp_path)?;
-            f.write_all(data)?;
+            let mut hasher = Sha256::new();
+            let mut rem = filesize;
+            while rem > 0 {
+                let n = (rem as usize).min(buf.len());
+                decoder.read_exact(&mut buf[..n])?;
+                hasher.update(&buf[..n]);
+                f.write_all(&buf[..n])?;
+                rem -= n as u64;
+            }
             f.flush()?;
-            let digest = hex_lower(&Sha256::digest(data));
-            staged.push((tmp_path, safe_name, filesize as u64, digest));
+            let pad_data = (4 - ((filesize as usize) % 4)) % 4;
+            if pad_data > 0 {
+                let mut skip = [0u8; 4];
+                decoder.read_exact(&mut skip[..pad_data])?;
+            }
+            staged.push((tmp_path, safe_name, filesize, hex_lower(&hasher.finalize())));
         }
 
         let mut out = Vec::with_capacity(staged.len());
@@ -227,7 +244,104 @@ pub fn extract_cpio_gzip(compressed: &[u8], destination: &Path) -> CoreResult<Ve
     res
 }
 
-fn read_http_req<R: BufRead>(reader: &mut R) -> CoreResult<(String, String, Vec<u8>)> {
+/// Extract a gzip-compressed POSIX Newc CPIO archive safely into `destination` (staged + atomic rename).
+pub fn extract_cpio_gzip(compressed: &[u8], destination: &Path) -> CoreResult<Vec<SharedFileMeta>> {
+    extract_cpio_gzip_from_reader(compressed, destination)
+}
+
+struct ChunkedWriter<W: Write> {
+    inner: W,
+}
+
+impl<W: Write> ChunkedWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner }
+    }
+
+    fn finish(mut self) -> std::io::Result<W> {
+        self.inner.write_all(b"0\r\n\r\n")?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for ChunkedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        write!(self.inner, "{:X}\r\n", buf.len())?;
+        self.inner.write_all(buf)?;
+        self.inner.write_all(b"\r\n")?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct ChunkedReader<'a, R: BufRead> {
+    reader: &'a mut R,
+    remaining: usize,
+    eof: bool,
+}
+
+impl<'a, R: BufRead> ChunkedReader<'a, R> {
+    fn new(reader: &'a mut R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            eof: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut sz_line = String::new();
+            if self.reader.read_line(&mut sz_line)? == 0 {
+                self.eof = true;
+                return Ok(0);
+            }
+            let hex = sz_line.trim().split(';').next().unwrap_or("");
+            let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunked size")
+            })?;
+            if chunk_len == 0 {
+                loop {
+                    let mut tr = String::new();
+                    if self.reader.read_line(&mut tr)? == 0 || tr.trim().is_empty() {
+                        break;
+                    }
+                }
+                self.eof = true;
+                return Ok(0);
+            }
+            self.remaining = chunk_len;
+        }
+        let to_read = buf.len().min(self.remaining);
+        let n = self.reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated chunked body",
+            ));
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            let mut crlf = [0u8; 2];
+            self.reader.read_exact(&mut crlf)?;
+        }
+        Ok(n)
+    }
+}
+
+fn read_http_req_headers<R: BufRead>(reader: &mut R) -> CoreResult<(String, String, usize, bool)> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Err(CoreError::Protocol("AirDrop peer closed connection".into()));
@@ -237,6 +351,7 @@ fn read_http_req<R: BufRead>(reader: &mut R) -> CoreResult<(String, String, Vec<
         return Err(CoreError::Protocol("malformed AirDrop HTTP request".into()));
     }
     let mut len = 0usize;
+    let mut chunked = false;
     loop {
         let mut h = String::new();
         reader.read_line(&mut h)?;
@@ -244,17 +359,31 @@ fn read_http_req<R: BufRead>(reader: &mut R) -> CoreResult<(String, String, Vec<
         if t.is_empty() {
             break;
         }
-        if let Some((k, v)) = t.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
         }
+    }
+    Ok((parts[0].to_string(), parts[1].to_string(), len, chunked))
+}
+
+fn read_http_req<R: BufRead>(reader: &mut R) -> CoreResult<(String, String, Vec<u8>)> {
+    let (method, path, len, chunked) = read_http_req_headers(reader)?;
+    if chunked {
+        let mut body = Vec::new();
+        ChunkedReader::new(reader).read_to_end(&mut body)?;
+        return Ok((method, path, body));
     }
     let mut body = vec![0u8; len];
     if len > 0 {
         reader.read_exact(&mut body)?;
     }
-    Ok((parts[0].to_string(), parts[1].to_string(), body))
+    Ok((method, path, body))
 }
 
 fn read_http_resp<R: BufRead>(reader: &mut R) -> CoreResult<(u16, Vec<u8>)> {
@@ -478,7 +607,24 @@ pub fn send_airdrop_files(
     airdrop_code: Option<String>,
     timeout: Duration,
 ) -> CoreResult<TransferSummary> {
-    let (archive, metas) = encode_cpio_gzip(file_paths)?;
+    if file_paths.is_empty() {
+        return Err(CoreError::InvalidInput("AirDrop requires at least one file".into()));
+    }
+    let mut descriptors = Vec::with_capacity(file_paths.len());
+    for path in file_paths {
+        let meta = fs::metadata(path)?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| CoreError::InvalidInput("invalid filename".into()))?
+            .to_string();
+        descriptors.push(AirDropFileDescriptor {
+            file_name: name,
+            file_type: "public.data".into(),
+            file_size: meta.len(),
+        });
+    }
+
     let tcp = TcpStream::connect_timeout(&target, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
@@ -506,18 +652,11 @@ pub fn send_airdrop_files(
     }
     let _disc = AirDropDiscoverResponse::decode_auto(&disc_body)?;
 
-    // 2. POST /Ask (Apple bplist00 over HTTPS TLS)
+    // 2. POST /Ask (Apple bplist00 over HTTPS TLS; zero payload read until approved)
     let ask = AirDropAskRequest {
         sender_computer_name: sender_name.to_string(),
         sender_model_name: model_name.to_string(),
-        files: metas
-            .iter()
-            .map(|m| AirDropFileDescriptor {
-                file_name: m.name.clone(),
-                file_type: "public.data".into(),
-                file_size: m.size,
-            })
-            .collect(),
+        files: descriptors,
         airdrop_code,
     };
     let ask_body = ask.to_bplist()?;
@@ -536,14 +675,14 @@ pub fn send_airdrop_files(
         return Err(CoreError::Protocol(format!("AirDrop /Ask failed: HTTP {ask_code}")));
     }
 
-    // 3. POST /Upload (CPIO+Gzip stream over HTTPS TLS)
+    // 3. POST /Upload (O(1) RAM 64 KiB chunked CPIO+Gzip stream over HTTPS TLS)
     write!(
         io_buf.get_mut(),
-        "POST /Upload HTTP/1.1\r\nHost: {target}\r\nUser-Agent: AirDrop/1.0\r\nAccept: */*\r\nContent-Type: application/x-cpio\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        archive.len()
+        "POST /Upload HTTP/1.1\r\nHost: {target}\r\nUser-Agent: AirDrop/1.0\r\nAccept: */*\r\nContent-Type: application/x-cpio\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
     )?;
-    io_buf.get_mut().write_all(&archive)?;
-    io_buf.get_mut().flush()?;
+    let (chunked_writer, metas) =
+        encode_cpio_gzip_to_writer(file_paths, ChunkedWriter::new(io_buf.get_mut()))?;
+    chunked_writer.finish()?;
     let (up_code, _) = read_http_resp(&mut io_buf)?;
     if up_code != 200 {
         return Err(CoreError::Protocol(format!("AirDrop /Upload failed: HTTP {up_code}")));
@@ -612,13 +751,17 @@ where
         write_http_resp(io_buf.get_mut(), 200, "OK", "application/json", b"{\"accepted\":true}")?;
     }
 
-    // 3. /Upload
-    let (_, path3, archive) = read_http_req(&mut io_buf)?;
+    // 3. /Upload (O(1) RAM streaming decode for both chunked and Content-Length uploads)
+    let (_, path3, up_len, up_chunked) = read_http_req_headers(&mut io_buf)?;
     if path3 != "/Upload" {
         write_http_resp(io_buf.get_mut(), 400, "Bad Request", "application/json", b"{}")?;
         return Err(CoreError::Protocol("expected /Upload".into()));
     }
-    let files = extract_cpio_gzip(&archive, destination)?;
+    let files = if up_chunked {
+        extract_cpio_gzip_from_reader(ChunkedReader::new(&mut io_buf), destination)?
+    } else {
+        extract_cpio_gzip_from_reader((&mut io_buf).take(up_len as u64), destination)?
+    };
     write_http_resp(io_buf.get_mut(), 200, "OK", "application/json", b"{\"uploaded\":true}")?;
 
     Ok(TransferSummary {
