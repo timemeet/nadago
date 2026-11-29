@@ -351,32 +351,39 @@ class HuaweiShareAdapter implements TransferAdapter {
       return;
     }
     _emit(TransferProgress(transferId, 0.1));
+    Timer? keepAlive;
+    var syntheticProgress = 0.1;
     try {
       final addr = '${target.address}:${target.port}';
       final senderName = sender.name;
       final filePaths = List<String>.of(paths);
-      final outcome = await Isolate.run<TransferOutcome>(() {
-        final core = NadagoRustCore.tryLoad();
-        if (core == null) return TransferOutcome.failed;
+      var totalBytes = 0;
+      for (final path in filePaths) {
         try {
-          core.sendHuaweiShare(
-            targetAddr: addr,
-            senderName: senderName,
-            filePaths: filePaths,
-          );
-          return TransferOutcome.complete;
-        } on RustCoreException catch (e) {
-          if (e.message.contains('declined')) return TransferOutcome.declined;
-          if (e.message.contains('timed out')) return TransferOutcome.timedOut;
-          return TransferOutcome.failed;
+          totalBytes += await File(path).length();
+        } catch (_) {}
+      }
+      final timeoutSecs = (45 + (totalBytes ~/ (1024 * 1024))).clamp(45, 300);
+      keepAlive = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (syntheticProgress < 0.9) {
+          syntheticProgress = (syntheticProgress + 0.05).clamp(0.1, 0.9);
+          _emit(TransferProgress(transferId, syntheticProgress));
         }
       });
+      final outcome = await _runHuaweiSendInIsolate(
+        addr: addr,
+        senderName: senderName,
+        filePaths: filePaths,
+        timeoutSecs: timeoutSecs,
+      );
       if (outcome == TransferOutcome.complete) {
         _emit(TransferProgress(transferId, 1.0));
       }
       _emit(TransferFinished(transferId, outcome));
     } catch (_) {
       _emit(TransferFinished(transferId, TransferOutcome.failed));
+    } finally {
+      keepAlive?.cancel();
     }
   }
 
@@ -468,3 +475,26 @@ class _HuaweiEndpoint {
   final String address;
   final int port;
 }
+
+Future<TransferOutcome> _runHuaweiSendInIsolate({
+  required String addr,
+  required String senderName,
+  required List<String> filePaths,
+  required int timeoutSecs,
+}) => Isolate.run<TransferOutcome>(() {
+  final core = NadagoRustCore.tryLoad();
+  if (core == null) return TransferOutcome.failed;
+  try {
+    core.sendHuaweiShare(
+      targetAddr: addr,
+      senderName: senderName,
+      filePaths: filePaths,
+      timeoutSecs: timeoutSecs,
+    );
+    return TransferOutcome.complete;
+  } on RustCoreException catch (e) {
+    if (e.message.contains('declined')) return TransferOutcome.declined;
+    if (e.message.contains('timed out')) return TransferOutcome.timedOut;
+    return TransferOutcome.failed;
+  }
+});

@@ -272,7 +272,11 @@ pub fn send_dfile_batch<S: Read + Write>(
     let mut total_chunks = 0u64;
     let mut buffer = vec![0u8; DFILE_MAX_CHUNK_BYTES];
 
-    for _ in 0..(files.len() * 8 + 64) {
+    // Large transfers (200 MiB+) trigger hundreds of receiver congestion/status
+    // frames (KIND_CONGESTION = 11) before KIND_DONE arrives; rely on socket
+    // read timeout for liveness and keep a high safety ceiling on packet count.
+    let max_packets = files.len().saturating_mul(8).saturating_add(65_536);
+    for _ in 0..max_packets {
         let (hdr, body) = read_dfile_packet(stream)?;
         if hdr.transaction != transaction
             || !matches!(hdr.kind, KIND_ACCEPT_A | KIND_ACCEPT_B | KIND_DONE)

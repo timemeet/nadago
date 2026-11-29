@@ -210,6 +210,11 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate {
               let ip = RadioBearerPlugin.formatSockaddr(address) else {
           return
         }
+        // Skip our own local awdl0 link-local address so the Mac does not list itself as a peer.
+        if RadioBearerPlugin.localAwdlAddresses().contains(ip) {
+          holder.emitted = true
+          return
+        }
         holder.emitted = true
         let plugin = holder.plugin
         let peerName = holder.name
@@ -258,6 +263,22 @@ final class RadioBearerPlugin: NSObject, CBCentralManagerDelegate {
         }
       }
     }
+  }
+
+  private static func localAwdlAddresses() -> Set<String> {
+    var result = Set<String>()
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return result }
+    defer { freeifaddrs(first) }
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let current = cursor {
+      let name = String(cString: current.pointee.ifa_name)
+      if name == "awdl0", let sa = current.pointee.ifa_addr, let ip = formatSockaddr(sa) {
+        result.insert(ip)
+      }
+      cursor = current.pointee.ifa_next
+    }
+    return result
   }
 
   private static func formatSockaddr(_ sa: UnsafePointer<sockaddr>) -> String? {

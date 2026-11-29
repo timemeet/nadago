@@ -127,6 +127,23 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (radioBearer?.onRequestPermissionsResult(requestCode, permissions, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onDestroy() {
+        radioBearer?.close()
+        radioBearer = null
+        super.onDestroy()
+    }
+
     companion object {
         private const val SAVE_DOCUMENT = 472
     }

@@ -1,6 +1,8 @@
 package app.nadago.nadago
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
@@ -22,6 +24,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.StatFs
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -47,6 +51,8 @@ class RadioBearerPlugin(
     private var advertising = false
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var awareSession: WifiAwareSession? = null
+    private val pendingPermissionCallbacks = mutableListOf<(Boolean) -> Unit>()
+    private var permissionRequestInFlight = false
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -103,12 +109,24 @@ class RadioBearerPlugin(
                 val paths = call.argument<List<String>>("paths").orEmpty()
                 result.success(openSystemShareSheet(paths))
             }
-            "createTemporaryP2pGroup" -> createTemporaryP2pGroup(result)
+            "createTemporaryP2pGroup" -> ensureNearbyPermissions { granted ->
+                if (granted) {
+                    createTemporaryP2pGroup(result)
+                } else {
+                    result.error("permission_denied", "NEARBY_WIFI_DEVICES permission required", null)
+                }
+            }
             "removeTemporaryP2pGroup", "leaveTemporaryHotspot" -> {
                 removeTemporaryP2pGroup()
                 result.success(true)
             }
-            "startWifiAwareSession" -> startWifiAwareSession(result)
+            "startWifiAwareSession" -> ensureNearbyPermissions { granted ->
+                if (granted) {
+                    startWifiAwareSession(result)
+                } else {
+                    result.success(false)
+                }
+            }
             "stopWifiAwareSession" -> {
                 awareSession?.close()
                 awareSession = null
@@ -262,6 +280,64 @@ class RadioBearerPlugin(
         }.getOrDefault(false)
     }
 
+    private fun requiredNearbyPermissions(): Array<String> {
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        return perms.toTypedArray()
+    }
+
+    private fun ensureNearbyPermissions(onResult: (Boolean) -> Unit) {
+        val missing = requiredNearbyPermissions().filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            onResult(true)
+            return
+        }
+        val activity = context as? Activity
+        if (activity == null) {
+            onResult(false)
+            return
+        }
+        pendingPermissionCallbacks.add(onResult)
+        if (!permissionRequestInFlight) {
+            permissionRequestInFlight = true
+            ActivityCompat.requestPermissions(
+                activity,
+                missing.toTypedArray(),
+                REQ_NEARBY_PERMISSIONS,
+            )
+        }
+    }
+
+    fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ): Boolean {
+        if (requestCode != REQ_NEARBY_PERMISSIONS) return false
+        permissionRequestInFlight = false
+        val nearbyOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.NEARBY_WIFI_DEVICES,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        }
+        val callbacks = pendingPermissionCallbacks.toList()
+        pendingPermissionCallbacks.clear()
+        callbacks.forEach { it(nearbyOk) }
+        return true
+    }
+
     @SuppressLint("MissingPermission")
     private fun createTemporaryP2pGroup(result: MethodChannel.Result) {
         val manager = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
@@ -272,26 +348,38 @@ class RadioBearerPlugin(
         val ch = p2pChannel ?: manager.initialize(context, mainHandler.looper, null).also {
             p2pChannel = it
         }
+        fun pollGroupInfo(attemptsLeft: Int) {
+            manager.requestGroupInfo(ch) { group ->
+                val ssid = group?.networkName.orEmpty()
+                val pass = group?.passphrase.orEmpty()
+                if (group != null && ssid.isNotEmpty() && pass.isNotEmpty()) {
+                    result.success(
+                        mapOf(
+                            "ssid" to ssid,
+                            "passphrase" to pass,
+                            "goIp" to "192.168.49.1",
+                            "frequency" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) group.frequency else 2437,
+                        ),
+                    )
+                } else if (attemptsLeft > 0) {
+                    mainHandler.postDelayed({ pollGroupInfo(attemptsLeft - 1) }, 300)
+                } else {
+                    result.error("p2p_group_info", "Wi-Fi Direct group created but info unavailable", null)
+                }
+            }
+        }
         manager.createGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                manager.requestGroupInfo(ch) { group ->
-                    if (group != null) {
-                        result.success(
-                            mapOf(
-                                "ssid" to (group.networkName ?: ""),
-                                "passphrase" to (group.passphrase ?: ""),
-                                "goIp" to "192.168.49.1",
-                                "frequency" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) group.frequency else 2437,
-                            ),
-                        )
-                    } else {
-                        result.error("p2p_group_info", "Wi-Fi Direct group created but info unavailable", null)
-                    }
-                }
+                pollGroupInfo(6)
             }
 
             override fun onFailure(reason: Int) {
-                result.error("p2p_create_failed", "createGroup failed with code $reason", null)
+                // Code 2 (BUSY) often means a previous group is still active; try reading it.
+                if (reason == WifiP2pManager.BUSY) {
+                    pollGroupInfo(2)
+                } else {
+                    result.error("p2p_create_failed", "createGroup failed with code $reason", null)
+                }
             }
         })
     }
@@ -340,5 +428,6 @@ class RadioBearerPlugin(
 
     companion object {
         const val CHANNEL_NAME = "app.nadago/bearer"
+        private const val REQ_NEARBY_PERMISSIONS = 473
     }
 }

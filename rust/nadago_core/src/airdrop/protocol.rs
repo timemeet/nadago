@@ -268,6 +268,7 @@ fn read_http_resp<R: BufRead>(reader: &mut R) -> CoreResult<(u16, Vec<u8>)> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| CoreError::Protocol("invalid AirDrop HTTP status".into()))?;
     let mut len = 0usize;
+    let mut chunked = false;
     loop {
         let mut h = String::new();
         reader.read_line(&mut h)?;
@@ -275,11 +276,41 @@ fn read_http_resp<R: BufRead>(reader: &mut R) -> CoreResult<(u16, Vec<u8>)> {
         if t.is_empty() {
             break;
         }
-        if let Some((k, v)) = t.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
         }
+    }
+    if chunked {
+        let mut body = Vec::new();
+        loop {
+            let mut sz_line = String::new();
+            reader.read_line(&mut sz_line)?;
+            let hex = sz_line.trim().split(';').next().unwrap_or("");
+            let chunk_len = usize::from_str_radix(hex, 16)
+                .map_err(|_| CoreError::Protocol("invalid AirDrop chunked size".into()))?;
+            if chunk_len == 0 {
+                // Consume trailing CRLF/trailers until blank line.
+                loop {
+                    let mut tr = String::new();
+                    if reader.read_line(&mut tr)? == 0 || tr.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let start = body.len();
+            body.resize(start + chunk_len, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
+        }
+        return Ok((code, body));
     }
     let mut body = vec![0u8; len];
     if len > 0 {
@@ -464,7 +495,7 @@ pub fn send_airdrop_files(
     let disc_req = encode_bplist(&PlistValue::Dict(BTreeMap::new()))?;
     write!(
         io_buf.get_mut(),
-        "POST /Discover HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "POST /Discover HTTP/1.1\r\nHost: {target}\r\nUser-Agent: AirDrop/1.0\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         disc_req.len()
     )?;
     io_buf.get_mut().write_all(&disc_req)?;
@@ -492,7 +523,7 @@ pub fn send_airdrop_files(
     let ask_body = ask.to_bplist()?;
     write!(
         io_buf.get_mut(),
-        "POST /Ask HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "POST /Ask HTTP/1.1\r\nHost: {target}\r\nUser-Agent: AirDrop/1.0\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         ask_body.len()
     )?;
     io_buf.get_mut().write_all(&ask_body)?;
@@ -508,7 +539,7 @@ pub fn send_airdrop_files(
     // 3. POST /Upload (CPIO+Gzip stream over HTTPS TLS)
     write!(
         io_buf.get_mut(),
-        "POST /Upload HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/x-cpio\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /Upload HTTP/1.1\r\nHost: {target}\r\nUser-Agent: AirDrop/1.0\r\nAccept: */*\r\nContent-Type: application/x-cpio\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         archive.len()
     )?;
     io_buf.get_mut().write_all(&archive)?;
@@ -654,8 +685,8 @@ mod tests {
             let (s, _) = listener.accept().unwrap();
             handle_incoming_airdrop_session(
                 s,
-                "Nadago Mac",
-                "Mac16,1",
+                "Nadago Desktop",
+                "PeerDesktop",
                 &dst_clone,
                 Duration::from_secs(10),
                 |ask| ask.airdrop_code.as_deref() == Some("842916"),
@@ -665,8 +696,8 @@ mod tests {
 
         let sent = send_airdrop_files(
             addr,
-            "Nadago Pixel",
-            "Pixel 10 Pro",
+            "Nadago Phone",
+            "PeerPhone",
             &[f1, f2],
             Some("842916".into()),
             Duration::from_secs(10),
@@ -677,5 +708,14 @@ mod tests {
         assert_eq!(recvd.files.len(), 2);
         assert_eq!(sent.files[0].sha256, recvd.files[0].sha256);
         assert_eq!(sent.files[1].sha256, recvd.files[1].sha256);
+    }
+
+    #[test]
+    fn airdrop_http_resp_parses_chunked_transfer_encoding() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut cursor = BufReader::new(&raw[..]);
+        let (code, body) = read_http_resp(&mut cursor).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, b"hello world");
     }
 }

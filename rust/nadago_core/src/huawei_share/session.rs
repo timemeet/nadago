@@ -575,8 +575,15 @@ pub fn send_files_to_peer(
     {
         let mut drained = 0usize;
         let mut frames = 0usize;
-        preview.set_read_timeout(Some(Duration::from_secs(10)))?;
         for _ in 0..4 {
+            // Wait up to 3s for the initial preview identity frames, then only 300ms
+            // after 2 frames so we don't stall 10s waiting for a non-existent 3rd frame.
+            let slice_timeout = if frames >= 2 {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(3)
+            };
+            preview.set_read_timeout(Some(slice_timeout))?;
             let mut p_head = [0u8; 16];
             match preview.read_exact(&mut p_head) {
                 Ok(()) => {
@@ -607,17 +614,24 @@ pub fn send_files_to_peer(
     control.set_read_timeout(Some(timeout))?;
     control.set_write_timeout(Some(timeout))?;
 
-    // Await previewOK on control channel. macOS surfaces SO_RCVTIMEO expiry as
-    // EAGAIN, which `read_control_frame` propagates; retry with short slices
-    // instead of failing the whole transfer on one timeout slice, mirroring
-    // the reference probe's select() loop semantics.
+    // Await previewOK briefly on control channel. Some receivers proceed directly
+    // to DFile without an explicit previewOK, so bound this wait to <= 3s instead
+    // of the full bulk-transfer timeout (which can be 60-300s for 200 MiB+ files).
     let mut preview_ok = false;
-    control.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let wait_deadline = std::time::Instant::now() + timeout;
+    let preview_wait = timeout.min(Duration::from_secs(3));
+    control.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let wait_deadline = std::time::Instant::now() + preview_wait;
     'wait: while std::time::Instant::now() < wait_deadline {
         let f = match read_control_frame(&mut control) {
             Ok(f) => f,
-            Err(ref e) if matches!(e, CoreError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock) => {
+            Err(ref e)
+                if matches!(
+                    e,
+                    CoreError::Io(io)
+                        if io.kind() == std::io::ErrorKind::WouldBlock
+                            || io.kind() == std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 continue 'wait;
             }
             Err(e) => {
@@ -644,10 +658,9 @@ pub fn send_files_to_peer(
     }
     control.set_read_timeout(Some(timeout))?;
     if !preview_ok {
-        // The native receiver may proceed directly to the DFile exchange after
-        // the preview handshake without an explicit previewOK on the control
-        // channel (observed on a HarmonyOS 7 test device). Continue streaming
-        // and let the DFile DONE exchange decide success or failure.
+        // Some receivers proceed directly to the DFile exchange after the preview
+        // handshake without an explicit previewOK on the control channel. Continue
+        // streaming and let the DFile DONE exchange decide success or failure.
         eprintln!("[hw_send] step20 previewOK not observed, continuing to DFile");
     } else {
         eprintln!("[hw_send] step20 previewOK received");
