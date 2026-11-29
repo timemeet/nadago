@@ -1,0 +1,24 @@
+name: nadago
+description: Cross-ecosystem offline file transfer powered by nadago-core Rust protocol kernel.
+publish_to: none
+version: 0.3.0+3
+environment:
+  sdk: ^3.11.5
+dependencies:
+  bonsoir: ^7.1.6
+  cryptography: ^2.9.0
+  file_selector: ^1.1.0
+  flutter:
+    sdk: flutter
+  mime: ^2.0.0
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  pointycastle: ^4.0.0
+  shared_preferences: ^2.5.5
+  uuid: ^4.5.3
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true

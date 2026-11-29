@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "附近文件互传"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "附近文件互传"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Nadago"
+    },
+    {
+      "name": "bluetooth_reason",
+      "value": "用于发现附近设备以建立离线直连互传"
+    }
+  ]
+}

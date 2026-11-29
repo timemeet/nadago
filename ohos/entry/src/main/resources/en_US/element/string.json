@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Nearby file transfer"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Nearby file transfer"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Nadago"
+    },
+    {
+      "name": "bluetooth_reason",
+      "value": "Discover nearby devices for offline file transfer"
+    }
+  ]
+}
